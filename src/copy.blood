@@ -38,15 +38,99 @@ priv struct Meter {
 
 /// Copies standard input to standard output until end of input. A reader that closes early
 /// ends the copy without an error.
-pub fn copy(total: Option<u64>, report: Report) needs { std.os.Libc, std.sys.Stdio } fails { CopyError } {
+pub fn copy(total: Option<u64>, report: Report) needs { Transfer, std.os.Libc, std.sys.Stdio } fails { CopyError } {
     let now = std.perf.now_ns()
     let meter = Meter { report, total, start: now, drawn_at: now }
     defer meter.finish()
+    if transfer(mut meter)? { return }
     let buffer = Vec.filled<u8>(CHUNK, 0)
     loop {
         let n = read_some(mut buffer, mut meter)?
         if n == 0 || !write_all(buffer[0..n], mut meter)? { break }
     }
+}
+
+/// Null offsets let Linux advance the original descriptors, including on partial transfers.
+pub extern service Transfer {
+    fn splice(input: i32, in_offset: u64, output: i32, out_offset: u64, len: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
+    fn copy_range(input: i32, in_offset: u64, output: i32, out_offset: u64, len: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
+}
+
+priv const F_GETPIPE_SZ: i32 = 1032
+priv const F_SETPIPE_SZ: i32 = 1031
+priv const FIONREAD: u64 = 0x541B
+/// Without this, `splice` waits for room in the output before it notices the end of input.
+priv const SPLICE_F_NONBLOCK: u32 = 2
+priv const BATCH: u64 = 1_048_576
+priv const PIPE_TARGET: i32 = 524_288
+
+/// Moves data inside the kernel for as long as both ends allow it. `false` means the buffered
+/// loop must carry on from the current offsets, which a failed call leaves untouched.
+priv fn transfer(mut meter: Meter) -> bool needs { Transfer, std.os.Libc, std.sys.Stdio } fails { CopyError } {
+    let input = std.os.Libc.fcntl(STDIN, F_GETPIPE_SZ, 0) ?? 0
+    let output = std.os.Libc.fcntl(STDOUT, F_GETPIPE_SZ, 0) ?? 0
+    // Avoid shrinking a large pipe or overriding a deliberately small one.
+    if output >= 65_536 && output < PIPE_TARGET {
+        let _ = std.os.Libc.fcntl(STDOUT, F_SETPIPE_SZ, PIPE_TARGET) ?? 0
+    }
+    let waited = false
+    loop {
+        // While `splice` waits on a socket or terminal it keeps the output pipe locked, and the
+        // reader cannot reach what it was already sent. So call it only once there is input.
+        if input == 0 || meter.report is .Live { wait(STDIN, std.os.POLLIN, mut meter) }
+        let n = try {
+            if input > 0 || output > 0 {
+                Transfer.splice(STDIN, 0, STDOUT, 0, BATCH, SPLICE_F_NONBLOCK)?
+            } else {
+                Transfer.copy_range(STDIN, 0, STDOUT, 0, BATCH, 0)?
+            }
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EPIPE { return true }
+                if code == std.os.EAGAIN && !waited {
+                    wait(STDIN, std.os.POLLIN, mut meter)
+                    // At end of input a full pipe may never drain, so wait for room only when
+                    // there is something to put in it. Otherwise `read` settles it.
+                    if !has_pending(STDIN) { return false }
+                    wait(STDOUT, std.os.POLLOUT, mut meter)
+                    waited = true
+                    continue
+                }
+                if input == 0 && output == 0 || unsupported(code) { return false }
+                // A socket reports a reset only once, so retrying could turn it into end of input.
+                // One end is a pipe, which leaves the other to blame.
+                if input > 0 { fail CopyError.Write { code } }
+                fail CopyError.Read { code }
+            }
+        }
+        if n == 0 {
+            // Some virtual files claim to be empty, so let `read` confirm the end. Not for a pipe,
+            // where 0 is certain, or a terminal, where Ctrl+D would have to be typed again.
+            return input > 0 || std.sys.Stdio.is_tty(STDIN)
+        }
+        waited = false
+        meter.bytes += n.to_u64()
+        meter.tick()
+    }
+}
+
+/// Whether `fd` reports unread bytes. The count is 32 bits wide, so a file with an exact multiple
+/// of 4 GiB left reads as `false`: that is a reason to try `read`, not proof of the end.
+priv fn has_pending(fd: i32) -> bool needs { std.os.Libc } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    try {
+        let _ = std.os.Libc.ioctl(fd, FIONREAD, mut value)?
+        value.load_u32_le(0) != 0
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// Whether `splice` refused these descriptors, or this moment, rather than failing to move data.
+priv fn unsupported(code: i32) -> bool {
+    code == std.os.EINVAL || code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EBADF ||
+        code == std.os.EPERM || code == std.os.ESPIPE || code == std.os.EAGAIN || code == std.os.ENOMEM
 }
 
 /// Reads once; `0` is end of input.

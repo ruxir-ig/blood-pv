@@ -6,7 +6,10 @@ import os
 from pathlib import Path
 import pty
 import re
+import resource
 import select
+import signal
+import socket
 import struct
 import subprocess
 import tempfile
@@ -92,6 +95,53 @@ class CLI(unittest.TestCase):
             for block in iter(lambda: dest.read(MIB), b""):
                 actual.update(block)
             self.assertEqual(expected.digest(), actual.digest())
+
+    def test_file_offsets(self):
+        data = os.urandom(2 * MIB + 71)
+        with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as dest:
+            source.write(data)
+            source.seek(31)
+            dest.write(b"keep")
+            dest.flush()
+            result = subprocess.run([BIN], stdin=source, stdout=dest, stderr=PIPE, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.summary(result.stderr, len(data) - 31)
+            self.assertEqual(os.lseek(source.fileno(), 0, os.SEEK_CUR), len(data))
+            self.assertEqual(os.lseek(dest.fileno(), 0, os.SEEK_CUR), len(data) - 31 + 4)
+            dest.seek(0)
+            self.assertEqual(dest.read(), b"keep" + data[31:])
+
+    def test_append_fallback(self):
+        # Linux rejects splice and copy_file_range on append-only outputs.
+        data = os.urandom(MIB + 1)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "output"
+            path.write_bytes(b"prefix")
+            with path.open("ab") as dest, tempfile.TemporaryFile() as source:
+                source.write(data)
+                source.seek(0)
+                for mode in (dict(input=data), dict(stdin=source)):
+                    result = subprocess.run([BIN], stdout=dest, stderr=PIPE, timeout=3, **mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.summary(result.stderr, len(data))
+            self.assertEqual(path.read_bytes(), b"prefix" + data * 2)
+
+    def test_virtual_input(self):
+        # A zero stat size need not mean an empty input.
+        with open("/proc/version", "rb") as source, tempfile.TemporaryFile() as dest:
+            result = subprocess.run([BIN], stdin=source, stdout=dest, stderr=PIPE, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            dest.seek(0)
+            self.assertEqual(dest.read(), Path("/proc/version").read_bytes())
+
+    def test_pipe_to_file(self):
+        data = os.urandom(2 * MIB + 3)
+        with tempfile.TemporaryFile() as dest:
+            result = subprocess.run([BIN], input=data, stdout=dest, stderr=PIPE, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.summary(result.stderr, len(data))
+            dest.seek(0)
+            self.assertEqual(dest.read(), data)
 
     def test_bounded_memory(self):
         # Keep both pipes moving while the main thread owns wait4 and its deadline.
@@ -284,3 +334,173 @@ class CLI(unittest.TestCase):
         with os.fdopen(w, "wb") as broken:
             result = subprocess.run([BIN], input=b"hello", stdout=PIPE, stderr=broken, timeout=2)
         self.assertEqual((result.returncode, result.stdout), (0, b"hello"))
+
+    def test_sockets(self):
+        data = os.urandom(MIB + 9)
+        for side in ("stdin", "stdout"):
+            with self.subTest(side=side):
+                ours, theirs = socket.socketpair()
+                with ours, theirs, child(**{side: theirs}) as proc:
+                    theirs.close()
+                    sink = ours if side == "stdin" else proc.stdin
+                    def produce():
+                        if side == "stdin":
+                            ours.sendall(data)
+                            ours.shutdown(socket.SHUT_WR)
+                        else:
+                            with sink:
+                                sink.write(data)
+                    worker = threading.Thread(target=produce)
+                    worker.start()
+                    ours.settimeout(3)
+                    source = proc.stdout if side == "stdin" else ours.makefile("rb")
+                    with source:
+                        self.assertEqual(source.read(), data)
+                    worker.join(1)
+                    self.assertEqual(proc.wait(timeout=2), 0)
+                    self.summary(proc.stderr.read(), len(data))
+
+    def test_reset_input(self):
+        # An idle socket must not hold back bytes already sent, and a reset, which the kernel
+        # reports only once, must not be mistaken for end of input.
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            ours = socket.create_connection(server.getsockname())
+            theirs, _ = server.accept()
+        with ours, theirs, child(stdin=theirs) as proc:
+            theirs.close()
+            ours.sendall(b"hello")
+            self.assertEqual(read_until(proc.stdout.fileno(), b"hello"), b"hello")
+            ours.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            ours.close()
+            self.assertEqual(proc.wait(timeout=2), 1)
+            self.assertIn(b"read error: Connection reset", proc.stderr.read())
+
+    def test_terminal_input(self):
+        # One Ctrl+D ends the input.
+        for output in (PIPE, subprocess.DEVNULL):
+            master, slave = pty.openpty()
+            try:
+                with child(stdin=slave, stdout=output) as proc:
+                    os.write(master, b"hi\n\x04")
+                    self.assertEqual(proc.wait(timeout=2), 0)
+                    self.summary(proc.stderr.read(), 3, b"3 B")
+            finally:
+                os.close(master)
+                os.close(slave)
+
+    def test_size_limit(self):
+        # A write that fails part way: the summary must match what reached the file.
+        limit = 1_500_001
+        data = os.urandom(2 * MIB)
+
+        def restrict():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+        with tempfile.TemporaryFile() as source:
+            source.write(data)
+            for mode in ("file", "pipe"):
+                with self.subTest(mode=mode), tempfile.TemporaryFile() as dest:
+                    source.seek(0)
+                    stdin = dict(stdin=source) if mode == "file" else dict(input=data)
+                    result = subprocess.run([BIN], stdout=dest, stderr=PIPE, timeout=3,
+                                            preexec_fn=restrict, **stdin)
+                    self.assertEqual(result.returncode, 1)
+                    summary, error = result.stderr.splitlines(keepends=True)
+                    self.summary(summary, limit)
+                    self.assertIn(b"write error: File too large", error)
+                    dest.seek(0)
+                    self.assertEqual(dest.read(), data[:limit])
+
+    def test_reader_leaves_midway(self):
+        with tempfile.TemporaryFile() as source:
+            source.truncate(64 * MIB)
+            source.seek(0)
+            with child(stdin=source) as proc:
+                self.assertEqual(len(proc.stdout.read(100_000)), 100_000)
+                proc.stdout.close()
+                self.assertEqual(proc.wait(timeout=2), 0)
+                self.assertEqual(proc.stderr.read().count(b"\n"), 1)
+
+    def test_virtual_input_to_pipe(self):
+        for path in ("/proc/version", "/proc/self/mounts", "/sys/kernel/mm/transparent_hugepage/enabled"):
+            if os.path.exists(path):
+                with self.subTest(path=path), open(path, "rb") as source:
+                    result = subprocess.run([BIN, "-q"], stdin=source, capture_output=True, timeout=2)
+                    self.assertEqual((result.returncode, result.stdout), (0, Path(path).read_bytes()))
+
+    def test_stays_in_kernel(self):
+        # rchar counts bytes from read(2) but not splice(2). Pauses must not end the fast path.
+        block = os.urandom(65536)
+        for nonblocking in (False, True):
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            with (self.subTest(nonblocking=nonblocking),
+                  os.fdopen(in_r, "rb") as stdin, os.fdopen(in_w, "wb") as feed,
+                  os.fdopen(out_r, "rb") as drain, os.fdopen(out_w, "wb") as stdout):
+                for fd in (in_r, out_w):
+                    os.set_blocking(fd, not nonblocking)
+                with child("-q", stdin=stdin, stdout=stdout) as proc:
+                    stdin.close()
+                    stdout.close()
+                    for _ in range(32):
+                        feed.write(block)
+                        feed.flush()
+                        self.assertEqual(drain.read(len(block)), block)
+                    try:
+                        counters = Path(f"/proc/{proc.pid}/io").read_text()
+                    except OSError:
+                        self.skipTest("no I/O accounting")
+                    self.assertLess(int(re.search(r"rchar: (\d+)", counters)[1]), MIB)
+                    feed.close()
+                    self.assertEqual(proc.wait(timeout=2), 0, proc.stderr.read())
+
+    def test_pipe_size(self):
+        # Only a pipe of ordinary size is enlarged.
+        for size, expected in ((4096, 4096), (MIB, MIB)):
+            r, w = os.pipe()
+            with os.fdopen(r, "rb") as reader, os.fdopen(w, "wb") as writer:
+                fcntl.fcntl(w, fcntl.F_SETPIPE_SZ, size)
+                with child("-q", stdout=writer) as proc:
+                    writer.close()
+                    proc.communicate(b"x", timeout=2)
+                self.assertEqual(fcntl.fcntl(reader, fcntl.F_GETPIPE_SZ), expected)
+                self.assertEqual(reader.read(), b"x")
+
+    def test_stop_and_continue(self):
+        with child() as proc:
+            proc.stdin.write(b"one")
+            proc.stdin.flush()
+            self.assertEqual(read_until(proc.stdout.fileno(), b"one"), b"one")
+            proc.send_signal(signal.SIGSTOP)
+            time.sleep(.05)
+            proc.send_signal(signal.SIGCONT)
+            time.sleep(.05)
+            output, err = proc.communicate(b"two", timeout=2)
+            self.assertEqual((proc.returncode, output), (0, b"two"), err)
+            self.summary(err, 6, b"6 B")
+
+    def test_end_of_input_with_full_output(self):
+        # Nothing is left to write, so an undrained pipe must not hold the program up.
+        for source in ("file", "pipe", "nonblocking pipe"):
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            with (self.subTest(source=source), tempfile.TemporaryFile() as file,
+                  os.fdopen(in_r, "rb") as stdin, os.fdopen(in_w, "wb") as feed,
+                  os.fdopen(out_r, "rb") as drain, os.fdopen(out_w, "wb") as stdout):
+                size = fcntl.fcntl(out_w, fcntl.F_SETPIPE_SZ, MIB)
+                data = os.urandom(size)
+                file.write(data)
+                file.seek(0)
+                os.set_blocking(in_r, source != "nonblocking pipe")
+                with child(stdin=file if source == "file" else stdin, stdout=stdout) as proc:
+                    stdin.close()
+                    stdout.close()
+                    if source != "file":
+                        feed.write(data)
+                        feed.flush()
+                        time.sleep(.1)
+                    feed.close()
+                    self.assertEqual(proc.wait(timeout=2), 0)
+                    self.summary(proc.stderr.read(), size)
+                    self.assertEqual(drain.read(), data)
