@@ -34,19 +34,24 @@ cmp input.bin output.bin
 
 ## Throughput compared with pv
 
-![Between pipes pv reached 17.65 GiB/s and blood-pv reached 3.62 GiB/s.](docs/benchmark.png)
+![File to pipe throughput was 21.39 GiB/s with blood-pv and 12.17 GiB/s with pv.](docs/benchmark.png)
 
-For fast local pipes, use [pv](https://www.ivarch.com/programs/pv.shtml). On Linux it can use `splice` to move data inside the kernel. This implementation reads and writes through one 128 KiB buffer. With `splice` disabled using `pv -C`, the gap shrinks considerably.
+On Linux, `blood-pv` uses `splice` for pipes and tries `copy_file_range` between files. If the kernel cannot use those paths, copying continues through a 128 KiB buffer. The program asks Linux to grow output pipes between 64 and 512 KiB to 512 KiB when permitted. Smaller pipes keep their existing limit. Do not modify an input file while the reader is using it, since `splice` can share the file’s pages with the reader.
 
-| Median throughput | blood-pv -q | pv -q | pv -q -C |
-|---|---:|---:|---:|
-| Pipe to pipe | 3.62 GiB/s | 17.65 GiB/s | 4.09 GiB/s |
-| File to pipe | 3.28 GiB/s | 10.37 GiB/s | 3.12 GiB/s |
-| File to file | 3.10 GiB/s | 3.45 GiB/s | 2.97 GiB/s |
+Append mode (`>>`) uses the buffered loop. If the output stalls with exactly a multiple of 4 GiB left in a file, the kernel’s 32-bit pending byte count can wrap to zero. The copy continues through the buffer in that case.
 
-I timed 18 runs per case after two warmups, rotating command order. Each copy used 256 MiB of random data on tmpfs, with `cat` at each pipe end. Times include process startup. All nine combinations passed a separate SHA-256 check. The host ran CachyOS, Linux 7.4 and pv 1.12.7 on a Core i7-13620H. A slow disk or network can dominate the result.
+| Median throughput | blood-pv | [pv](https://www.ivarch.com/programs/pv.shtml) | pv -C | Earlier blood-pv |
+|---|---:|---:|---:|---:|
+| Pipe to pipe | 23.02 GiB/s | 23.38 GiB/s | 2.39 GiB/s | 3.69 GiB/s |
+| File to pipe | 21.39 GiB/s | 12.17 GiB/s | 3.45 GiB/s | 3.58 GiB/s |
+| Pipe to file | 4.04 GiB/s | 3.86 GiB/s | 3.35 GiB/s | 3.36 GiB/s |
+| File to file | 3.55 GiB/s | 3.54 GiB/s | 3.11 GiB/s | 3.07 GiB/s |
 
-For a local comparison, install pv and run `python3 bench/compare.py 256 18`. That script uses the same three paths and a simpler timing loop with one warmup.
+The largest gain over stock pv was from a file to a pipe, where this build won 23 of 24 rounds. Between pipes, this build reached 6.23× the throughput of the [original buffered version](https://github.com/ruxir-ig/blood-pv/tree/4620d0f9f5ece6c42c4f5cf9a41170e11c561d70). Results depend on pipe capacity, the filesystem and the processes at either end.
+
+I ran 24 copies per case after two warmups, using every ordering of the four programs once. Each run copied 256 MiB of random data in quiet mode (`-q`) on tmpfs. Times include startup and `cat` at each pipe end. All 16 combinations passed a separate SHA-256 check. The host ran CachyOS, Linux 7.4 and pv 1.12.7 on a Core i7-13620H. The `-C` flag disables splice in stock pv.
+
+For a quick local comparison, install pv and run `python3 bench/compare.py 256 24`. That script compares the current build against stock pv with and without splice.
 
 ## What happens at the ends of the pipe
 
