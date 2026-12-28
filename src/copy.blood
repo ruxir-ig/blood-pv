@@ -26,6 +26,7 @@ pub enum CopyError {
 }
 
 /// Bytes delivered so far, and when to show them next.
+@derive(Copy)
 priv struct Meter {
     report: Report,
     total: Option<u64>,
@@ -142,5 +143,9 @@ priv fn columns() -> u64 needs { std.os.Libc } {
 
 /// Progress is best effort: a closed standard error must not stop the copy.
 priv fn show(text: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_err_bytes(text)
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
 }
