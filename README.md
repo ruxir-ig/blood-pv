@@ -1,106 +1,65 @@
 # blood-pv
 
-A small pipe viewer written in [Blood](https://github.com/anomalyco/blood). It copies stdin to
-stdout unchanged and shows how much has passed, how fast and, when you give it the total, how
-long is left. The model is [pv](https://www.ivarch.com/programs/pv.shtml), with only its core
-feature.
+Put `blood-pv` in a pipeline to see how many bytes have passed and how fast they are moving. It copies stdin to stdout and writes the progress line to stderr, so the next command receives just the data.
 
-```console
-$ blood-pv -s "$(stat -c %s disk.img)" < disk.img | gzip > disk.img.gz
+```sh
+make build
+tar -cf - src | ./blood-pv | gzip > source.tar.gz
+```
+
+Build on Linux x86-64 with AVX2, Blood 0.0.25, Clang 16 or newer and Make. To limit compiler parallelism, run `BLOOD_JOBS=2 make build`. Run `make test` with Python 3.
+
+## Give it a total for an ETA
+
+```sh
+./blood-pv -s "$(stat -c %s disk.img)" < disk.img | gzip > disk.img.gz
+```
+
+```text
 4.0 MiB 0:00:02 [1.9 MiB/s] 50% ETA 0:00:02
 ```
 
-## Build and test
+`-s` or `--size` takes a whole number of bytes. The optional suffixes `K`, `M`, `G` and `T` use powers of 1024 in either case. A size of zero means unknown. The total is an estimate, so a larger stream can pass 100% and copying continues.
 
-You need Linux on x86-64 with AVX2, Blood 0.0.25 and Clang 16 or newer. The tests also need Python 3,
-standard library only.
+On a terminal the line updates every second. The displayed speed covers the latest interval and the ETA uses the average since startup. A stalled input still gets updates. A blocked write can pause them.
 
-```sh
-make build    # writes ./blood-pv
-make test     # check, lint, unit tests, then black-box tests in tests/
-```
-
-`BLOOD_JOBS=2 make build` limits the compiler's worker threads.
-
-## Usage
-
-```text
-blood-pv [-s SIZE] [-q]
-
--s, --size SIZE   expected bytes, for the percentage and ETA
--q, --quiet       no progress and no summary; errors are still reported
--h, --help        print help
--V, --version     print the version
-```
-
-`SIZE` is a whole number of bytes with an optional `K`, `M`, `G` or `T` in either case. These are
-powers of 1024. `0` means the total is unknown. Input always comes from stdin; there are no file
-arguments.
+- Redirect stderr to keep just the final summary with the exact byte count and average speed.
+- Use `-q` or `--quiet` to suppress progress and the summary. Errors still go to stderr.
+- `-h` or `--help` shows usage. `-V` or `--version` prints the version.
 
 ```sh
-# Watch a copy with a known size
-./blood-pv -s 64M < input.bin > output.bin
-
-# Measure how fast a command produces data
-tar -cf - src | ./blood-pv > /dev/null
-
-# Keep a one-line record in a script
-./blood-pv < input.bin 2> copy.log > output.bin
-
-# Stop early: the closed pipe is not an error
-yes | ./blood-pv -q | head -n 3
+./blood-pv < input.bin > output.bin 2> copy.log
+cmp input.bin output.bin
 ```
 
-## What it prints
+## Throughput compared with pv
 
-The input bytes go to stdout. Progress, the final summary and diagnostics go to stderr.
+![Between pipes pv reached 17.65 GiB/s and blood-pv reached 3.62 GiB/s.](docs/benchmark.png)
 
-- **On a terminal** one line is redrawn every second, even while the input is stalled. It shows
-  bytes so far, elapsed time, the rate since the last redraw, and with `-s` the percentage and
-  ETA. The ETA uses the average rate since the start.
-- **At the end** a summary replaces that line. It has the exact byte count and the average rate.
-- **When stderr is a file or a pipe** you get only the summary:
+For fast local pipes, use [pv](https://www.ivarch.com/programs/pv.shtml). On Linux it can use `splice` to move data inside the kernel. This implementation reads and writes through one 128 KiB buffer. With `splice` disabled using `pv -C`, the gap shrinks considerably.
 
-```text
-67108864 bytes (64.0 MiB) in 0:00:01, 1.2 GiB/s, 100%
-```
+| Median throughput | blood-pv -q | pv -q | pv -q -C |
+|---|---:|---:|---:|
+| Pipe to pipe | 3.62 GiB/s | 17.65 GiB/s | 4.09 GiB/s |
+| File to pipe | 3.28 GiB/s | 10.37 GiB/s | 3.12 GiB/s |
+| File to file | 3.10 GiB/s | 3.45 GiB/s | 2.97 GiB/s |
 
-The percentage can pass 100 if the real size was larger than `SIZE`.
+I timed 18 runs per case after two warmups, rotating command order. Each copy used 256 MiB of random data on tmpfs, with `cat` at each pipe end. Times include process startup. All nine combinations passed a separate SHA-256 check. The host ran CachyOS, Linux 7.4 and pv 1.12.7 on a Core i7-13620H. A slow disk or network can dominate the result.
+
+For a local comparison, install pv and run `python3 bench/compare.py 256 18`. That script uses the same three paths and a simpler timing loop with one warmup.
+
+## What happens at the ends of the pipe
+
+Input comes from stdin only. There are no filename arguments, rate limits or custom display formats. The copy loop handles partial writes and waits on nonblocking descriptors with `poll`. Memory use stays bounded as the stream grows.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | All input was copied, or the reader closed the pipe early |
-| 1 | A read or write failed |
-| 2 | Bad option or size |
+| 0 | Copy finished or the downstream reader closed early |
+| 1 | Read or write failed |
+| 2 | Invalid option or size |
 
-## How it works
+An already closed stdin or stdout behaves like `/dev/null`. Ctrl+C leaves the latest progress line in place without a final summary.
 
-One 128 KiB buffer is read and written in a loop, so memory use does not grow with the stream.
-Bytes are passed on as soon as they arrive. Partial writes continue where they stopped, and
-non-blocking descriptors are waited on with `poll`. The source is in `src/`: `main.blood` for the
-command line, `copy.blood` for the loop and display, `meter.blood` for the arithmetic and text.
+The command line lives in [main.blood](src/main.blood), the transfer loop in [copy.blood](src/copy.blood) and the rate calculations in [meter.blood](src/meter.blood).
 
-## Speed compared with pv
-
-`pv` is much faster into a pipe, because it moves the data inside the kernel with `splice`. With
-that turned off (`pv -C`), the two are close.
-
-Median GiB/s over 15 alternating runs with 512 MiB of random data (range in brackets):
-
-| | `blood-pv -q` | `pv -q` | `pv -q -C` |
-|---|---|---|---|
-| file to pipe | 3.68 (3.30 to 3.93) | 13.20 (8.67 to 16.71) | 3.38 (3.02 to 3.88) |
-| pipe to pipe | 3.98 (3.33 to 4.47) | 21.33 (15.37 to 24.21) | 4.31 (3.78 to 4.92) |
-| file to file | 3.09 (2.86 to 3.25) | 3.60 (2.71 to 3.76) | 3.12 (2.78 to 3.28) |
-
-Measured with pv 1.12.7 on an i7-13620H laptop, Linux 7.4, files on tmpfs, other work running.
-The times include starting the processes and the `cat` at each pipe end. Reproduce with
-`python3 bench/compare.py`.
-
-## Limitations
-
-- Linux only. Other systems are untested.
-- No rate limiting, `splice`, file arguments, custom formats or progress bar.
-- While the reader is blocked, the line can stop updating until the current write finishes.
-- If stdin or stdout is closed outright (`<&-`, `>&-`), it behaves like `/dev/null`, with no error.
-- Interrupting with Ctrl+C leaves the last progress line in place and prints no summary.
+[Measurement details](docs/measurements.json) · [Blood compiler](https://github.com/anomalyco/blood)
