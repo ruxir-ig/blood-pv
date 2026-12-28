@@ -65,6 +65,14 @@ class CLI(unittest.TestCase):
         self.assertEqual(result.stdout, data)
         return result.stderr
 
+    def in_kernel(self, proc):
+        # rchar counts bytes from read(2) but not splice(2).
+        try:
+            counters = Path(f"/proc/{proc.pid}/io").read_text()
+        except OSError:
+            self.skipTest("no I/O accounting")
+        self.assertLess(int(re.search(r"rchar: (\d+)", counters)[1]), MIB)
+
     def summary(self, line, count, human=None, percent=None):
         amount = re.escape(human) if human else HUMAN
         suffix = b"" if percent is None else f", {percent}%".encode()
@@ -430,7 +438,7 @@ class CLI(unittest.TestCase):
                     self.assertEqual((result.returncode, result.stdout), (0, Path(path).read_bytes()))
 
     def test_stays_in_kernel(self):
-        # rchar counts bytes from read(2) but not splice(2). Pauses must not end the fast path.
+        # Pauses must not end the fast path.
         block = os.urandom(65536)
         for nonblocking in (False, True):
             in_r, in_w = os.pipe()
@@ -447,11 +455,7 @@ class CLI(unittest.TestCase):
                         feed.write(block)
                         feed.flush()
                         self.assertEqual(drain.read(len(block)), block)
-                    try:
-                        counters = Path(f"/proc/{proc.pid}/io").read_text()
-                    except OSError:
-                        self.skipTest("no I/O accounting")
-                    self.assertLess(int(re.search(r"rchar: (\d+)", counters)[1]), MIB)
+                    self.in_kernel(proc)
                     feed.close()
                     self.assertEqual(proc.wait(timeout=2), 0, proc.stderr.read())
 
@@ -479,6 +483,82 @@ class CLI(unittest.TestCase):
             output, err = proc.communicate(b"two", timeout=2)
             self.assertEqual((proc.returncode, output), (0, b"two"), err)
             self.summary(err, 6, b"6 B")
+
+    def test_switch_to_nonblocking(self):
+        # The flag belongs to the open pipe, so another program can set it during the copy.
+        data = os.urandom(3 * MIB)
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        with (os.fdopen(in_r, "rb") as stdin, os.fdopen(in_w, "wb") as feed,
+              os.fdopen(out_r, "rb") as drain, os.fdopen(out_w, "wb") as stdout,
+              child(stdin=stdin, stdout=stdout) as proc):
+            feed.write(b"one")
+            feed.flush()
+            self.assertEqual(read_until(out_r, b"one"), b"one")
+            for fd in (in_r, out_w):
+                os.set_blocking(fd, False)
+            stdin.close()
+            stdout.close()
+            def produce():
+                with feed:
+                    feed.write(data)
+            worker = threading.Thread(target=produce)
+            worker.start()
+            time.sleep(.1)
+            received = drain.read(2 * MIB)
+            self.in_kernel(proc)
+            self.assertEqual(received + drain.read(), data)
+            worker.join(1)
+            self.assertEqual(proc.wait(timeout=2), 0)
+            self.summary(proc.stderr.read(), 3 + len(data))
+
+    def test_stalled_socket_frees_the_writer(self):
+        # Waiting on the socket must not lock the input pipe: a non-blocking writer would hang.
+        ours, theirs = socket.socketpair()
+        with ours, theirs, child("-q", stdout=theirs) as proc:
+            theirs.close()
+            fd = proc.stdin.fileno()
+            os.set_blocking(fd, False)
+            sent = []
+            def produce():
+                deadline = time.monotonic() + .5
+                while time.monotonic() < deadline:
+                    try:
+                        sent.append(os.write(fd, bytes(65536)))
+                    except BlockingIOError:
+                        time.sleep(.01)
+            worker = threading.Thread(target=produce, daemon=True)
+            worker.start()
+            worker.join(1.5)
+            stuck = worker.is_alive()
+            ours.settimeout(2)
+            received = len(ours.recv(65536))
+            worker.join(2)
+            proc.stdin.close()
+            while chunk := ours.recv(65536):
+                received += len(chunk)
+            self.assertFalse(stuck)
+            self.assertEqual(received, sum(sent))
+            self.assertEqual(proc.wait(timeout=2), 0)
+
+    def test_display_moves_with_full_output(self):
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            with child(stderr=slave) as proc:
+                fd = proc.stdin.fileno()
+                os.set_blocking(fd, False)
+                deadline = time.monotonic() + .3
+                while time.monotonic() < deadline:
+                    try:
+                        os.write(fd, bytes(65536))
+                    except BlockingIOError:
+                        time.sleep(.01)
+                for _ in range(2):
+                    read_until(master, rb"KiB[^\r\n]*/s", 1.5)
+        finally:
+            os.close(master)
+            os.close(slave)
 
     def test_end_of_input_with_full_output(self):
         # Nothing is left to write, so an undrained pipe must not hold the program up.

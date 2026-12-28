@@ -59,7 +59,7 @@ pub extern service Transfer {
 priv const F_GETPIPE_SZ: i32 = 1032
 priv const F_SETPIPE_SZ: i32 = 1031
 priv const FIONREAD: u64 = 0x541B
-/// Without this, `splice` waits for room in the output before it notices the end of input.
+/// Without this, `splice` waits for room in the output, even at the end of input.
 priv const SPLICE_F_NONBLOCK: u32 = 2
 priv const BATCH: u64 = 1_048_576
 priv const PIPE_TARGET: i32 = 524_288
@@ -74,13 +74,19 @@ priv fn transfer(mut meter: Meter) -> bool needs { Transfer, std.os.Libc, std.sy
         let _ = std.os.Libc.fcntl(STDOUT, F_SETPIPE_SZ, PIPE_TARGET) ?? 0
     }
     let waited = false
+    // Between two pipes, sleeping inside `splice` saves calls and locks neither pipe meanwhile.
+    // Towards a socket it would lock the input pipe and hold up its writer. A live display has
+    // to wake up to redraw.
+    let blocking = input > 0 && output > 0 && !(meter.report is .Live)
     loop {
         // While `splice` waits on a socket or terminal it keeps the output pipe locked, and the
         // reader cannot reach what it was already sent. So call it only once there is input.
-        if input == 0 || meter.report is .Live { wait(STDIN, std.os.POLLIN, mut meter) }
+        if input == 0 || meter.report is .Live { let _ = wait(STDIN, std.os.POLLIN, mut meter) }
+        // Go in only with input at hand: at its end, a full output would hold `splice` up.
+        if blocking && wait(STDIN, std.os.POLLIN, mut meter) & std.os.POLLIN == 0 { return false }
         let n = try {
             if input > 0 || output > 0 {
-                Transfer.splice(STDIN, 0, STDOUT, 0, BATCH, SPLICE_F_NONBLOCK)?
+                Transfer.splice(STDIN, 0, STDOUT, 0, BATCH, if blocking { 0 } else { SPLICE_F_NONBLOCK })?
             } else {
                 Transfer.copy_range(STDIN, 0, STDOUT, 0, BATCH, 0)?
             }
@@ -88,12 +94,17 @@ priv fn transfer(mut meter: Meter) -> bool needs { Transfer, std.os.Libc, std.sy
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 if code == std.os.EPIPE { return true }
+                if code == std.os.EAGAIN && blocking {
+                    // One of the pipes is non-blocking, whatever the flags say.
+                    blocking = false
+                    continue
+                }
                 if code == std.os.EAGAIN && !waited {
-                    wait(STDIN, std.os.POLLIN, mut meter)
+                    let seen = wait(STDIN, std.os.POLLIN, mut meter)
                     // At end of input a full pipe may never drain, so wait for room only when
                     // there is something to put in it. Otherwise `read` settles it.
-                    if !has_pending(STDIN) { return false }
-                    wait(STDOUT, std.os.POLLOUT, mut meter)
+                    if seen & std.os.POLLIN == 0 || input == 0 && !has_pending(STDIN) { return false }
+                    let _ = wait(STDOUT, std.os.POLLOUT, mut meter)
                     waited = true
                     continue
                 }
@@ -136,7 +147,7 @@ priv fn unsupported(code: i32) -> bool {
 /// Reads once; `0` is end of input.
 priv fn read_some(mut buffer: Vec<u8>, mut meter: Meter) -> u64 needs { std.os.Libc, std.sys.Stdio } fails { CopyError } {
     // Without a display there is nothing to do while input stalls, so just block in `read`.
-    if meter.report is .Live { wait(STDIN, std.os.POLLIN, mut meter) }
+    if meter.report is .Live { let _ = wait(STDIN, std.os.POLLIN, mut meter) }
     loop {
         let n = try {
             std.os.Libc.read(STDIN, mut buffer)?
@@ -173,18 +184,25 @@ priv fn write_all(bytes: [u8], mut meter: Meter) -> bool needs { std.os.Libc, st
 /// Whether the failed call should run again, after waiting for a non-blocking `fd` if need be.
 priv fn retry(code: i32, fd: i32, events: i16, mut meter: Meter) -> bool needs { std.os.Libc, std.sys.Stdio } {
     if code == std.os.EAGAIN {
-        wait(fd, events, mut meter)
+        let _ = wait(fd, events, mut meter)
         return true
     }
     code == std.os.EINTR
 }
 
-/// Waits until `fd` is ready, redrawing on time. Poll errors are left for the next read or write.
-priv fn wait(fd: i32, events: i16, mut meter: Meter) needs { std.os.Libc, std.sys.Stdio } {
+/// Waits until `fd` is ready, redrawing on time, and returns what `poll` saw. Poll errors read as
+/// nothing and are left for the next read or write.
+priv fn wait(fd: i32, events: i16, mut meter: Meter) -> i16 needs { std.os.Libc, std.sys.Stdio } {
+    let polled = std.os.poll_batch(fd, events)
     loop {
-        let ready = std.os.term_poll(fd, events, meter.timeout_ms())
+        let ready = try {
+            std.os.Libc.poll(mut polled, std.ffi.CNfds.from_u64(1), meter.timeout_ms())?
+        } catch {
+            std.os.Errno { code } => -code,
+        }
         meter.tick()
-        if ready != 0 && ready != -std.os.EINTR { break }
+        if ready > 0 { return polled.items[0].revents }
+        if ready < 0 && ready != -std.os.EINTR { return 0 }
     }
 }
 
