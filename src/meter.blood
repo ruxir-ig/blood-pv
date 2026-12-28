@@ -1,0 +1,86 @@
+/// Pure arithmetic and text for sizes, rates and progress lines.
+namespace blood_pv
+
+priv const NS_PER_SEC: u64 = 1_000_000_000
+
+@derive(Copy)
+pub struct BadSize {}
+
+/// Bytes in `text`: decimal digits and an optional K, M, G or T suffix (powers of 1024).
+pub fn parse_size(text: str) -> u64 fails { BadSize } {
+    let b: [u8] = text
+    let len = b.len()
+    if len == 0 || b[0] < '0' || b[0] > '9' { fail BadSize {} }
+    let shift: u64 = match b[len - 1] {
+        'k' | 'K' => 10,
+        'm' | 'M' => 20,
+        'g' | 'G' => 30,
+        't' | 'T' => 40,
+        _ => 0,
+    }
+    let digits = if shift == 0 { len } else { len - 1 }
+    let n = std.num.parse_u64(text[0..digits]) catch { _ => fail BadSize {} }
+    if n > (std.u64.MAX >> shift) { fail BadSize {} }
+    n << shift
+}
+
+/// `n` bytes with a binary unit and one truncated decimal: `5 B`, `1.5 KiB`, `64.0 MiB`.
+pub fn human(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let units = ["KiB", "MiB", "GiB", "TiB"]
+    loop (i: u64 = 0, unit: u64 = 1024) {
+        if i == 3 || n / unit < 1024 {
+            break "${n / unit}.${n % unit * 10 / unit} ${units[i]}"
+        }
+        continue(i + 1, unit * 1024)
+    }
+}
+
+/// Whole seconds of `ns` as `H:MM:SS`.
+pub fn clock(ns: u64) -> str {
+    let s = ns / NS_PER_SEC
+    let minutes = s / 60 % 60
+    let seconds = s % 60
+    "${s / 3600}:${minutes / 10}${minutes % 10}:${seconds / 10}${seconds % 10}"
+}
+
+/// `a * b / c` without overflow in the product; a result past `u64` saturates.
+priv fn mul_div(a: u64, b: u64, c: u64) -> u64 {
+    let (quotient, _) = std.u64.div_rem_wide(a.mul_wide(b), c) ?? (std.u64.MAX, 0)
+    quotient
+}
+
+/// Bytes per second for `bytes` moved in `ns`.
+pub fn rate(bytes: u64, ns: u64) -> u64 {
+    mul_div(bytes, NS_PER_SEC, if ns == 0 { 1 } else { ns })
+}
+
+/// Whole percent of `total`, which may pass 100 when the estimate was too small.
+pub fn percent(bytes: u64, total: u64) -> u64 {
+    mul_div(bytes, 100, total)
+}
+
+/// Time left at the average rate so far, or `-:--:--` before any byte has moved.
+pub fn eta(bytes: u64, total: u64, ns: u64) -> str {
+    if bytes >= total { return clock(0) }
+    if bytes == 0 { return "-:--:--" }
+    clock(mul_div(total - bytes, ns, bytes))
+}
+
+/// The line redrawn while copying. `speed` is the rate since the previous redraw.
+pub fn progress_line(bytes: u64, ns: u64, speed: u64, total: Option<u64>) -> str {
+    let line = "${human(bytes)} ${clock(ns)} [${human(speed)}/s]"
+    if total is .Some(t) {
+        line.push(" ${percent(bytes, t)}% ETA ${eta(bytes, t, ns)}")
+    }
+    line
+}
+
+/// The one line left behind when the copy ends, without a newline.
+pub fn summary_line(bytes: u64, ns: u64, total: Option<u64>) -> str {
+    let line = "$bytes bytes (${human(bytes)}) in ${clock(ns)}, ${human(rate(bytes, ns))}/s"
+    if total is .Some(t) {
+        line.push(", ${percent(bytes, t)}%")
+    }
+    line
+}

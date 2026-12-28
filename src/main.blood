@@ -1,0 +1,58 @@
+/// The command line: options, usage errors and exit codes.
+namespace blood_pv
+
+pub const VERSION: str = "0.1.0"
+
+/// Copy standard input to standard output and report progress on standard error.
+@derive(cli.Command)
+pub struct Options {
+    @cli.Command(short: "s", value_name: "SIZE", help: "Expected bytes, for percentage and ETA (K, M, G, T = powers of 1024; 0 = unknown)")
+    size: Option<str>,
+    @cli.Command(short: "q", help: "Show no progress or summary; errors are still reported")
+    quiet: bool,
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    cli.run_as<Options>("blood-pv", VERSION) { o => run(o) }
+}
+
+priv fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let total: Option<u64> = .None
+    if o.size is .Some(text) {
+        total = try {
+            let n = parse_size(text)?
+            if n == 0 { .None } else { .Some(n) }
+        } catch {
+            BadSize {} => {
+                complain("invalid size '$text' (expected bytes, optionally with K, M, G or T)")
+                return 2
+            }
+        }
+    }
+    // A closed reader must fail the write with EPIPE, not kill the process.
+    std.sys.Process.ignore_sigpipe()
+    let report: Report = if o.quiet {
+        .Quiet
+    } else if std.sys.Stdio.is_tty(STDERR) {
+        .Live
+    } else {
+        .Summary
+    }
+    try {
+        copy(total, report)?
+        0
+    } catch {
+        CopyError.Read { code } => {
+            complain("read error: ${std.os.Errno { code }.message()}")
+            1
+        }
+        CopyError.Write { code } => {
+            complain("write error: ${std.os.Errno { code }.message()}")
+            1
+        }
+    }
+}
+
+priv fn complain(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-pv: $message")
+}

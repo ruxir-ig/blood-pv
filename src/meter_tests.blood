@@ -1,0 +1,53 @@
+namespace blood_pv
+
+test "parses sizes" {
+    assert parse_size("0")? == 0
+    assert parse_size("1234")? == 1234
+    assert parse_size("1k")? == 1024
+    assert parse_size("3M")? == 3 * 1024 * 1024
+    assert parse_size("2g")? == 2 * 1024 * 1024 * 1024
+    assert parse_size("1T")? == 1024 * 1024 * 1024 * 1024
+    assert parse_size("18446744073709551615")? == std.u64.MAX
+    assert parse_size("16777215T")? == 16777215 << 40
+}
+
+test "refuses bad sizes" {
+    for text in ["", "K", "-1", "+1", " 1", "1 ", "1.5M", "12X", "1KK", "1_000", "18446744073709551616", "16777216T"] {
+        assert (try parse_size(text)).is_err()
+    }
+}
+
+test "picks human units" {
+    assert human(0) == "0 B"
+    assert human(1023) == "1023 B"
+    assert human(1024) == "1.0 KiB"
+    assert human(1536) == "1.5 KiB"
+    assert human(1024 * 1024 - 1) == "1023.9 KiB"
+    assert human(67108864) == "64.0 MiB"
+    assert human(std.u64.MAX) == "16777215.9 TiB"
+}
+
+test "formats elapsed time" {
+    assert clock(999_999_999) == "0:00:00"
+    assert clock(61_000_000_000) == "0:01:01"
+    assert clock(360_000_000_000_000) == "100:00:00"
+}
+
+test "rates and estimates survive extremes" {
+    assert rate(1000, 500_000_000) == 2000
+    assert rate(5, 0) == 5_000_000_000
+    assert rate(std.u64.MAX, 1) == std.u64.MAX
+    assert percent(std.u64.MAX, std.u64.MAX) == 100
+    assert percent(300, 200) == 150
+    assert eta(0, 10, 5) == "-:--:--"
+    assert eta(20, 10, 5) == "0:00:00"
+    assert eta(25, 100, 10_000_000_000) == "0:00:30"
+}
+
+test "builds status lines" {
+    let second: u64 = 1_000_000_000
+    assert progress_line(2048, 2 * second, 1024, .None) == "2.0 KiB 0:00:02 [1.0 KiB/s]"
+    assert progress_line(2048, 2 * second, 0, .Some(4096)) == "2.0 KiB 0:00:02 [0 B/s] 50% ETA 0:00:02"
+    assert summary_line(5, second, .None) == "5 bytes (5 B) in 0:00:01, 5 B/s"
+    assert summary_line(5, second, .Some(10)) == "5 bytes (5 B) in 0:00:01, 5 B/s, 50%"
+}

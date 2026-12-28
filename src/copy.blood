@@ -1,0 +1,146 @@
+/// The copy loop and the progress display.
+namespace blood_pv
+
+priv const STDIN: i32 = 0
+priv const STDOUT: i32 = 1
+priv const STDERR: i32 = 2
+
+/// The only data buffer, so memory stays flat however long the stream is.
+priv const CHUNK: u64 = 131_072
+priv const REDRAW_NS: u64 = 1_000_000_000
+
+/// What standard error receives.
+@derive(Copy)
+pub enum Report {
+    Quiet,
+    /// One line at the end.
+    Summary,
+    /// A line redrawn every second, then the summary.
+    Live,
+}
+
+@derive(Copy)
+pub enum CopyError {
+    Read { code: i32 },
+    Write { code: i32 },
+}
+
+/// Bytes delivered so far, and when to show them next.
+priv struct Meter {
+    report: Report,
+    total: Option<u64>,
+    start: u64,
+    bytes: u64 = 0,
+    drawn_at: u64,
+    drawn_bytes: u64 = 0,
+}
+
+/// Copies standard input to standard output until end of input. A reader that closes early
+/// ends the copy without an error.
+pub fn copy(total: Option<u64>, report: Report) needs { std.os.Libc, std.sys.Stdio } fails { CopyError } {
+    let now = std.perf.now_ns()
+    let meter = Meter { report, total, start: now, drawn_at: now }
+    defer meter.finish()
+    let buffer = Vec.filled<u8>(CHUNK, 0)
+    loop {
+        let n = read_some(mut buffer, mut meter)?
+        if n == 0 || !write_all(buffer[0..n], mut meter)? { break }
+    }
+}
+
+/// Reads once; `0` is end of input.
+priv fn read_some(mut buffer: Vec<u8>, mut meter: Meter) -> u64 needs { std.os.Libc, std.sys.Stdio } fails { CopyError } {
+    // Without a display there is nothing to do while input stalls, so just block in `read`.
+    if meter.report is .Live { wait(STDIN, std.os.POLLIN, mut meter) }
+    loop {
+        let n = try {
+            std.os.Libc.read(STDIN, mut buffer)?
+        } catch {
+            std.os.Errno { code } => {
+                if !retry(code, STDIN, std.os.POLLIN, mut meter) { fail CopyError.Read { code } }
+                continue
+            }
+        }
+        break n.to_u64()
+    }
+}
+
+/// Writes all of `bytes`, however many calls that takes. `false` means the reader has gone.
+priv fn write_all(bytes: [u8], mut meter: Meter) -> bool needs { std.os.Libc, std.sys.Stdio } fails { CopyError } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = try {
+            std.os.Libc.write(STDOUT, bytes[done..])?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EPIPE { return false }
+                if !retry(code, STDOUT, std.os.POLLOUT, mut meter) { fail CopyError.Write { code } }
+                continue
+            }
+        }
+        done += n.to_u64()
+        meter.bytes += n.to_u64()
+        meter.tick()
+    }
+    true
+}
+
+/// Whether the failed call should run again, after waiting for a non-blocking `fd` if need be.
+priv fn retry(code: i32, fd: i32, events: i16, mut meter: Meter) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    if code == std.os.EAGAIN {
+        wait(fd, events, mut meter)
+        return true
+    }
+    code == std.os.EINTR
+}
+
+/// Waits until `fd` is ready, redrawing on time. Poll errors are left for the next read or write.
+priv fn wait(fd: i32, events: i16, mut meter: Meter) needs { std.os.Libc, std.sys.Stdio } {
+    loop {
+        let ready = std.os.term_poll(fd, events, meter.timeout_ms())
+        meter.tick()
+        if ready != 0 && ready != -std.os.EINTR { break }
+    }
+}
+
+/// Milliseconds until the next redraw, rounded up, or `-1` for no limit.
+priv fn Meter.timeout_ms(m: Meter) -> i32 {
+    if !(m.report is .Live) { return -1 }
+    let since = std.perf.now_ns() - m.drawn_at
+    if since >= REDRAW_NS { 0 } else { ((REDRAW_NS - since + 999_999) / 1_000_000).to_i32() }
+}
+
+/// Redraws the progress line when a second has passed.
+priv fn Meter.tick(mut m: Meter) needs { std.os.Libc, std.sys.Stdio } {
+    if !(m.report is .Live) { return }
+    let now = std.perf.now_ns()
+    let since = now - m.drawn_at
+    if since < REDRAW_NS { return }
+    let line = progress_line(m.bytes, now - m.start, rate(m.bytes - m.drawn_bytes, since), m.total)
+    // A wrapped line could not be redrawn in place. The text is ASCII, so bytes are columns.
+    let width = columns()
+    let shown = if line.len() < width { line.len() } else { width - 1 }
+    show("\r\x1b[K${line[0..shown]}")
+    m.drawn_at = now
+    m.drawn_bytes = m.bytes
+}
+
+priv fn Meter.finish(m: Meter) needs { std.sys.Stdio } {
+    let line = summary_line(m.bytes, std.perf.now_ns() - m.start, m.total)
+    match m.report {
+        .Quiet => {}
+        .Summary => show("$line\n"),
+        .Live => show("\r\x1b[K$line\n"),
+    }
+}
+
+/// Columns of the terminal on standard error, or 80 when it does not say.
+priv fn columns() -> u64 needs { std.os.Libc } {
+    let cols = try { std.os.term_winsize(STDERR)?.cols.to_u64() } catch { std.os.Errno { .. } => 0 }
+    if cols == 0 { 80 } else { cols }
+}
+
+/// Progress is best effort: a closed standard error must not stop the copy.
+priv fn show(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(text)
+}
