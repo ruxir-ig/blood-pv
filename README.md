@@ -53,7 +53,7 @@ yes | ./blood-pv -q | head -n 3
 
 ## What it prints
 
-Everything goes to stderr.
+The input bytes go to stdout. Progress, the final summary and diagnostics go to stderr.
 
 - **On a terminal** one line is redrawn every second, even while the input is stalled. It shows
   bytes so far, elapsed time, the rate since the last redraw, and with `-s` the percentage and
