@@ -50,7 +50,7 @@ pub fn copy(total: Option<u64>, report: Report) needs { Transfer, std.os.Libc, s
     loop {
         let n = read_some(mut buffer, mut meter)?
         if n == 0 || !write_all(buffer[0..n], mut meter)? { break }
-        if n == FIRST_CHUNK { buffer = Vec.filled<u8>(CHUNK, 0) }
+        if n == buffer.len() && n < CHUNK { buffer = Vec.filled<u8>(CHUNK, 0) }
     }
 }
 

@@ -598,6 +598,25 @@ class CLI(unittest.TestCase):
                     result = subprocess.run([BIN, "-q"], input=data, stdout=out, timeout=2)
                 self.assertEqual((result.returncode, path.read_bytes()), (0, b"head" + data))
 
+    def test_buffer_grows_once(self):
+        # A packet pipe hands over one 4 KiB write per read, however large the buffer is.
+        data, count = os.urandom(4096), 20_000
+        source, feed = os.pipe2(os.O_DIRECT)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "out")
+            with path.open("ab") as out:
+                proc = subprocess.Popen([BIN, "-q"], stdin=source, stdout=out)
+            os.close(source)
+            with os.fdopen(feed, "wb", buffering=0) as stdin:
+                for _ in range(count):
+                    stdin.write(data)
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(path.read_bytes(), data * count)
+        # Clearing a new buffer for every read takes longer than the system calls do.
+        self.assertLess(usage.ru_utime, usage.ru_stime / 2)
+
     def test_end_of_input_with_full_output(self):
         # Nothing is left to write, so an undrained pipe must not hold the program up.
         for source in ("file", "pipe", "nonblocking pipe"):
