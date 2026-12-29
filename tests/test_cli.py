@@ -438,8 +438,8 @@ class CLI(unittest.TestCase):
                     self.assertEqual((result.returncode, result.stdout), (0, Path(path).read_bytes()))
 
     def test_stays_in_kernel(self):
-        # Pauses must not end the fast path.
-        block = os.urandom(65536)
+        # Pauses must not end the fast path. Linux gives a busy user pipes of only 8 KiB.
+        block = os.urandom(4096)
         for nonblocking in (False, True):
             in_r, in_w = os.pipe()
             out_r, out_w = os.pipe()
@@ -451,7 +451,7 @@ class CLI(unittest.TestCase):
                 with child("-q", stdin=stdin, stdout=stdout) as proc:
                     stdin.close()
                     stdout.close()
-                    for _ in range(32):
+                    for _ in range(512):
                         feed.write(block)
                         feed.flush()
                         self.assertEqual(drain.read(len(block)), block)
@@ -559,6 +559,44 @@ class CLI(unittest.TestCase):
         finally:
             os.close(master)
             os.close(slave)
+
+    def test_small_writes(self):
+        # Naps between small writes must neither lose nor reorder anything.
+        data = os.urandom(MIB)
+        for step in (1000, 4096):
+            with self.subTest(step=step), child(stdin=PIPE) as proc:
+                fd = proc.stdin.fileno()
+                def produce():
+                    with proc.stdin:
+                        for at in range(0, len(data), step):
+                            os.write(fd, data[at:at + step])
+                worker = threading.Thread(target=produce)
+                worker.start()
+                self.assertEqual(proc.stdout.read(), data)
+                worker.join(1)
+                self.assertEqual(proc.wait(timeout=2), 0)
+                self.summary(proc.stderr.read(), len(data))
+
+    def test_stop_and_go(self):
+        # One byte at a time, each sent only after the last arrived.
+        with child("-q") as proc:
+            for i in range(2000):
+                byte = bytes([i % 256])
+                proc.stdin.write(byte)
+                proc.stdin.flush()
+                self.assertEqual(read_until(proc.stdout.fileno(), re.escape(byte)), byte)
+            self.assertEqual(proc.communicate(timeout=2), (b"", b""))
+
+    def test_append_sizes(self):
+        # The buffer grows after the first full read, so check around both sizes.
+        for size in (0, 1, 4095, 4096, 4097, 131071, 135168, 135169):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder, "out")
+                path.write_bytes(b"head")
+                data = os.urandom(size)
+                with path.open("ab") as out:
+                    result = subprocess.run([BIN, "-q"], input=data, stdout=out, timeout=2)
+                self.assertEqual((result.returncode, path.read_bytes()), (0, b"head" + data))
 
     def test_end_of_input_with_full_output(self):
         # Nothing is left to write, so an undrained pipe must not hold the program up.

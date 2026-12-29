@@ -3,7 +3,7 @@ BLOOD ?= blood
 .PHONY: build test check clean
 
 build:
-	$(BLOOD) build blood_pv.main -o ./blood-pv
+	$(BLOOD) build blood_pv.main --lto full -o ./blood-pv
 
 test: check build
 	$(BLOOD) test

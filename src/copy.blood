@@ -7,6 +7,9 @@ priv const STDERR: i32 = 2
 
 /// The only data buffer, so memory stays flat however long the stream is.
 priv const CHUNK: u64 = 131_072
+/// Often the first read only confirms the end of input, so the full buffer waits until data
+/// fills this much.
+priv const FIRST_CHUNK: u64 = 4096
 priv const REDRAW_NS: u64 = 1_000_000_000
 
 /// What standard error receives.
@@ -38,15 +41,16 @@ priv struct Meter {
 
 /// Copies standard input to standard output until end of input. A reader that closes early
 /// ends the copy without an error.
-pub fn copy(total: Option<u64>, report: Report) needs { Transfer, std.os.Libc, std.sys.Stdio } fails { CopyError } {
+pub fn copy(total: Option<u64>, report: Report) needs { Transfer, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { CopyError } {
     let now = std.perf.now_ns()
     let meter = Meter { report, total, start: now, drawn_at: now }
     defer meter.finish()
     if transfer(mut meter)? { return }
-    let buffer = Vec.filled<u8>(CHUNK, 0)
+    let buffer = Vec.filled<u8>(FIRST_CHUNK, 0)
     loop {
         let n = read_some(mut buffer, mut meter)?
         if n == 0 || !write_all(buffer[0..n], mut meter)? { break }
+        if n == FIRST_CHUNK { buffer = Vec.filled<u8>(CHUNK, 0) }
     }
 }
 
@@ -62,18 +66,24 @@ priv const FIONREAD: u64 = 0x541B
 /// Without this, `splice` waits for room in the output, even at the end of input.
 priv const SPLICE_F_NONBLOCK: u32 = 2
 priv const BATCH: u64 = 1_048_576
+/// The most `copy_file_range` is asked for at once.
+priv const MAX_BATCH: u64 = 268_435_456
+priv const QUICK_NS: u64 = 5_000_000
+priv const SLOW_NS: u64 = 50_000_000
 priv const PIPE_TARGET: i32 = 524_288
+/// The shortest sleep there is. Linux adds about 50 microseconds of its own.
+priv const NAP: std.time.Duration = std.time.nanos(1_000)
 
 /// Moves data inside the kernel for as long as both ends allow it. `false` means the buffered
 /// loop must carry on from the current offsets, which a failed call leaves untouched.
-priv fn transfer(mut meter: Meter) -> bool needs { Transfer, std.os.Libc, std.sys.Stdio } fails { CopyError } {
+priv fn transfer(mut meter: Meter) -> bool needs { Transfer, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { CopyError } {
     let input = std.os.Libc.fcntl(STDIN, F_GETPIPE_SZ, 0) ?? 0
     let output = std.os.Libc.fcntl(STDOUT, F_GETPIPE_SZ, 0) ?? 0
-    // Avoid shrinking a large pipe or overriding a deliberately small one.
-    if output >= 65_536 && output < PIPE_TARGET {
-        let _ = std.os.Libc.fcntl(STDOUT, F_SETPIPE_SZ, PIPE_TARGET) ?? 0
-    }
+    let _ = enlarge(STDOUT, output)
     let waited = false
+    let pacer = Pacer {}
+    let room = input
+    let batch = BATCH
     // Between two pipes, sleeping inside `splice` saves calls and locks neither pipe meanwhile.
     // Towards a socket it would lock the input pipe and hold up its writer. A live display has
     // to wake up to redraw.
@@ -88,7 +98,10 @@ priv fn transfer(mut meter: Meter) -> bool needs { Transfer, std.os.Libc, std.sy
             if input > 0 || output > 0 {
                 Transfer.splice(STDIN, 0, STDOUT, 0, BATCH, if blocking { 0 } else { SPLICE_F_NONBLOCK })?
             } else {
-                Transfer.copy_range(STDIN, 0, STDOUT, 0, BATCH, 0)?
+                let start = std.perf.now_ns()
+                let copied = Transfer.copy_range(STDIN, 0, STDOUT, 0, batch, 0)?
+                batch = next_batch(batch, std.perf.now_ns() - start)
+                copied
             }
         } catch {
             std.os.Errno { code } => {
@@ -123,7 +136,27 @@ priv fn transfer(mut meter: Meter) -> bool needs { Transfer, std.os.Libc, std.sy
         waited = false
         meter.bytes += n.to_u64()
         meter.tick()
+        if input > 0 && pacer.nap_after(n.to_u64(), room.to_u64()) {
+            // The pipe needs space for what arrives meanwhile.
+            room = enlarge(STDIN, room)
+            std.time.sleep(NAP)
+        }
     }
+}
+
+/// Lets a pipe of ordinary size hold more and returns its size. A larger pipe stays as it is, and
+/// so does a deliberately small one.
+priv fn enlarge(fd: i32, size: i32) -> i32 needs { std.os.Libc } {
+    if size < 65_536 || size >= PIPE_TARGET { return size }
+    std.os.Libc.fcntl(fd, F_SETPIPE_SZ, PIPE_TARGET) ?? size
+}
+
+/// Some filesystems share the blocks instead of copying them, which takes no longer for a large
+/// range than for a small one. Slow calls get shorter, to leave time for the display.
+pub fn next_batch(batch: u64, took_ns: u64) -> u64 {
+    if took_ns < QUICK_NS && batch < MAX_BATCH { return batch * 2 }
+    if took_ns > SLOW_NS && batch > BATCH { return batch / 2 }
+    batch
 }
 
 /// Whether `fd` reports unread bytes. The count is 32 bits wide, so a file with an exact multiple

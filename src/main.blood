@@ -12,13 +12,13 @@ pub struct Options {
     quiet: bool,
 }
 
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     provide { Transfer } {
         cli.run_as<Options>("blood-pv", VERSION) { o => run(o) }
     }
 }
 
-priv fn run(o: Options) -> u8 needs { Transfer, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+priv fn run(o: Options) -> u8 needs { Transfer, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let total: Option<u64> = .None
     if o.size is .Some(text) {
         total = try {

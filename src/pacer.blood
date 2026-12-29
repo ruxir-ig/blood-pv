@@ -1,0 +1,45 @@
+/// When to let small writes pile up instead of waking for each one.
+namespace blood_pv
+
+/// Every wake-up costs the writer as well as this program, so with larger transfers there is
+/// too little to save.
+priv const SMALL: u64 = 32_768
+/// A nap pays when it gathers this many times more than one wake-up did.
+priv const GAIN: u64 = 4
+priv const FIRST_WAIT: u32 = 8
+priv const LAST_WAIT: u32 = 4096
+
+/// Naps only while they pay. A lone message goes straight through, and a writer that waits for
+/// its answer costs a failed nap ever more rarely.
+@derive(Copy)
+pub struct Pacer {
+    /// Transfers to go before the next trial.
+    wait: u32 = FIRST_WAIT,
+    /// How long to stay awake after a nap that gathered nothing.
+    penalty: u32 = FIRST_WAIT,
+    /// Bytes per wake-up before the naps began, `0` while awake.
+    unit: u64 = 0,
+}
+
+/// Whether to nap after a transfer of `n` bytes, given pipes that hold `room`.
+pub fn Pacer.nap_after(mut p: Pacer, n: u64, room: u64) -> bool {
+    if p.unit > 0 {
+        if n >= p.unit * GAIN {
+            p.penalty = FIRST_WAIT
+            // Close to full, the writer would stop and wait for the nap to end.
+            if n <= room / 2 { return true }
+        } else if p.penalty < LAST_WAIT {
+            p.penalty *= 2
+        }
+        p.unit = 0
+        p.wait = p.penalty
+        return false
+    }
+    if n > SMALL { return false }
+    if p.wait > 0 {
+        p.wait -= 1
+        return false
+    }
+    p.unit = n
+    true
+}

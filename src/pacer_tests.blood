@@ -1,0 +1,50 @@
+namespace blood_pv
+
+priv const ROOM: u64 = 524_288
+
+/// Naps taken over `count` transfers of `awake` bytes, or `rested` right after a nap.
+priv fn naps(mut p: Pacer, count: u32, awake: u64, rested: u64) -> u32 {
+    let taken: u32 = 0
+    let napped = false
+    for _ in 0..count {
+        napped = p.nap_after(if napped { rested } else { awake }, ROOM)
+        if napped { taken += 1 }
+    }
+    taken
+}
+
+test "lets the first messages straight through" {
+    let p = Pacer {}
+    assert naps(mut p, 8, 100, 100) == 0
+}
+
+test "keeps napping while small writes pile up" {
+    let p = Pacer {}
+    assert naps(mut p, 1000, 4096, 163_840) == 992
+}
+
+test "gives up on a writer that waits for its answer" {
+    let p = Pacer {}
+    assert naps(mut p, 100_000, 64, 64) < 40
+}
+
+test "stays awake for large transfers" {
+    let p = Pacer {}
+    assert naps(mut p, 1000, 65_536, 524_288) == 0
+}
+
+test "wakes up before the pipe fills" {
+    let p = Pacer {}
+    assert naps(mut p, 9, 32_768, 0) == 1
+    assert !p.nap_after(400_000, ROOM)
+    assert naps(mut p, 8, 32_768, 0) == 0
+}
+
+test "asks for more at once while copies stay quick" {
+    let batch: u64 = 1_048_576
+    for _ in 0..20 { batch = next_batch(batch, 100_000) }
+    assert batch == 268_435_456
+    assert next_batch(batch, 20_000_000) == batch
+    for _ in 0..20 { batch = next_batch(batch, 900_000_000) }
+    assert batch == 1_048_576
+}
